@@ -22,6 +22,8 @@ ENDPOINTS = [
 ]
 UA = "HandleCaddie-courses-builder/1.0 (golf push-cart companion app)"
 KINDS = "^(hole|green|fairway|bunker|tee|water_hazard|lateral_water_hazard)$"
+AREA_KINDS = "^(green|fairway|bunker|tee|water_hazard|lateral_water_hazard)$"     # the same without the hole line (a line is never a relation)
+TREES = 'way["natural"~"^(wood|tree_row)$"]'        # woods and lines of trees: the display draws them as trees
 PAUSE = float(os.environ.get("PAUSE", "3"))     # polite gap between requests to the shared servers
 
 
@@ -77,6 +79,7 @@ def overpass(query, deadline=None, timeout=None, tries=2, endpoints=None):
                 res = json.loads(text)
                 _note(ep, True)
                 res["_server"] = ep.split("/")[2]
+                res["hc_rel"] = True                         # the app checks for this: the query below asks for relations (multipolygon fairways)
                 return res
             except OutOfTime:
                 raise
@@ -88,6 +91,22 @@ def overpass(query, deadline=None, timeout=None, tries=2, endpoints=None):
         for v in _bad.values():          # a pause is over: give every server another chance on the second round
             v[1] = 0
     raise RuntimeError(f"all servers failed: {last}")
+
+
+def slim_trees(data, max_pts=60):
+    """Woods can be huge. Keep each outline to a handful of points (6 decimals is about 10 cm) so the files stay small."""
+    for e in data.get("elements", []):
+        t = e.get("tags") or {}
+        if e.get("type") != "way" or t.get("natural") not in ("wood", "tree_row"):
+            continue
+        g = e.get("geometry") or []
+        if len(g) > max_pts:
+            k = -(-len(g) // max_pts)
+            g = g[::k] + ([g[-1]] if (len(g) - 1) % k else [])
+        e["geometry"] = [{"lat": round(p["lat"], 6), "lon": round(p["lon"], 6)} for p in g]
+        e.pop("nodes", None)
+        e.pop("bounds", None)
+    return data
 
 
 def kinds_in(data):
@@ -174,22 +193,57 @@ def _saved_index():
         return []
 
 
+def region_clause():
+    """(setup statements, area filter) for the region: the bounding box when there is one, else the ISO area."""
+    box = os.environ.get("BBOX") or BBOXES.get(REGION)
+    if box:
+        return "", f"({box})"
+    return f'area["ISO3166-2"="{REGION}"]->.s;', "(area.s)"
+
+
+def changed_points(since_iso):
+    """Where golf-related things changed in OpenStreetMap since [since_iso] (UTC, like 2026-12-01T00:00:00Z): things tagged golf=*, plus any point
+    near a golf course (moving a fairway's corner changes only a point, not the fairway's own record). One query for the whole region."""
+    pre, flt = region_clause()
+    q = (f'[out:json][timeout:180];{pre}nwr["leisure"="golf_course"]{flt}->.c;'
+         f'(nwr["golf"](newer:"{since_iso}"){flt};node(newer:"{since_iso}")(around.c:1200););out center;')
+    data = overpass(q, timeout=120, tries=3)
+    pts = []
+    for el in data.get("elements", []):
+        if "lat" in el and "lon" in el:
+            pts.append((el["lat"], el["lon"]))
+        elif "center" in el:
+            pts.append((el["center"]["lat"], el["center"]["lon"]))
+    return pts
+
+
+def metres(a, b):
+    import math
+    la1, lo1, la2, lo2 = map(math.radians, (a[0], a[1], b[0], b[1]))
+    h = math.sin((la2 - la1) / 2) ** 2 + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2
+    return 12742000 * math.asin(math.sqrt(h))
+
+
+def iso(ts):
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def holes_in_course(c):
     sel = {"way": f"way({c['id']})", "relation": f"rel({c['id']})"}.get(c["type"])
     if not sel:
         return None
     return (f'[out:json][timeout:60];{sel};map_to_area->.a;'
-            f'(way["golf"~"{KINDS}"](area.a);node["golf"="pin"](area.a););out geom;')
+            f'(way["golf"~"{KINDS}"](area.a);rel["golf"~"{AREA_KINDS}"](around:3000,{c["lat"]},{c["lon"]});node["golf"="pin"](area.a);{TREES}(area.a););out geom;')
 
 
 def holes_around(c, r=3000):
     la, lo = c["lat"], c["lon"]
-    return (f'[out:json][timeout:60];(way["golf"~"{KINDS}"](around:{r},{la},{lo});'
-            f'node["golf"="pin"](around:{r},{la},{lo}););out geom;')
+    return (f'[out:json][timeout:60];(way["golf"~"{KINDS}"](around:{r},{la},{lo});rel["golf"~"{AREA_KINDS}"](around:{r},{la},{lo});'
+            f'node["golf"="pin"](around:{r},{la},{lo});{TREES}(around:{r},{la},{lo}););out geom;')
 
 
 def trim_index(data):
-    """Keep only named courses, with just the name tag and a centre point."""
+    """Keep only named courses, with the name, a centre point and (when the map has them) the website and phone, which the app checks before use."""
     out = []
     for e in data.get("elements", []):
         name = (e.get("tags") or {}).get("name", "").strip()
@@ -201,7 +255,12 @@ def trim_index(data):
             la, lo = e["lat"], e["lon"]
         else:
             continue
-        out.append({"type": e["type"], "id": e["id"], "center": {"lat": la, "lon": lo}, "tags": {"name": name}})
+        tags = {"name": name}
+        for k in ("website", "contact:website", "phone", "contact:phone"):
+            v = ((e.get("tags") or {}).get(k) or "").strip()
+            if v and len(v) <= 300:
+                tags[k] = v
+        out.append({"type": e["type"], "id": e["id"], "center": {"lat": la, "lon": lo}, "tags": tags})
     return out
 
 
@@ -236,6 +295,30 @@ def main():
     def has_file(e): return os.path.exists(os.path.join(OUT, "c", key(e) + ".json"))
     # courses with no file yet come first, so an interrupted run still gets the most useful ones done; refreshes come last
     todo = sorted(idx, key=lambda e: (has_file(e), (status.get(key(e)) or {}).get("t", 0)))
+
+    # MODE=incremental (the daily run): only courses that are new, whose surroundings changed in OpenStreetMap since the last check, or that were
+    # left unfinished last time, plus a few of the oldest copies so nothing goes stale. MODE=full (the monthly run) goes through every course.
+    mode = os.environ.get("MODE", "full")
+    rotate = int(os.environ.get("ROTATE", "6"))
+    affected = set()
+    if mode == "incremental":
+        since = status.get("_last_check") or iso(now - 3 * 86400)
+        pending = set(status.get("_pending") or [])
+        try:
+            pts = changed_points(since)
+            print(f"{len(pts)} changed points since {since}", flush=True)
+            affected = {key(e) for e in idx if any(metres((e["center"]["lat"], e["center"]["lon"]), p) <= 2500 for p in pts)}
+            status["_last_check"] = iso(now - 3600)            # an hour of overlap, so an edit made during this run is not missed
+        except OutOfTime:
+            raise
+        except Exception as ex:
+            print(f"could not ask what changed ({ex}); refreshing only new courses, unfinished ones and the oldest copies", flush=True)
+        affected |= pending
+        fresh = [e for e in todo if not has_file(e)]
+        have = [e for e in todo if has_file(e)]                # already oldest first
+        todo = fresh + [e for e in have if key(e) in affected] + [e for e in have if key(e) not in affected][:rotate]
+        print(f"{len(fresh)} new, {sum(1 for e in have if key(e) in affected)} changed or unfinished, {min(rotate, max(0, len(have) - len(affected)))} oldest copies", flush=True)
+    done_keys = set()
 
     ok = kept = failed = unmapped = skipped = 0
     stopped_early = False
@@ -293,8 +376,9 @@ def main():
             name = e["tags"]["name"]
             if data:
                 with open(path, "w") as f:
-                    json.dump(data, f, separators=(",", ":"))
+                    json.dump(slim_trees(data), f, separators=(",", ":"))
                 status[k] = {"t": now, "result": "ok"}
+                done_keys.add(k)
                 ok += 1
                 print(f"[{n}/{len(todo)}] OK     {name} ({count_holes(data)} holes)", flush=True)
             elif os.path.exists(path):
@@ -320,6 +404,8 @@ def main():
         print("time budget used up; keeping what was built so far", flush=True)
     finally:
         # always leave consistent files behind (even on a stop), so the workflow can still publish what was built
+        if mode == "incremental":
+            status["_pending"] = sorted(affected - done_keys)       # changed but not rebuilt yet (a stop or a failure): the next run does these first
         with open(status_path, "w") as f:
             json.dump(status, f, separators=(",", ":"))
         with open(os.path.join(OUT, "index.json"), "w") as f:
