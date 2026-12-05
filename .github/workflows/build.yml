@@ -5,13 +5,16 @@ on:
   workflow_dispatch:           # also lets you press "Run workflow" by hand
 permissions:
   contents: write
+concurrency:
+  group: course-data
+  cancel-in-progress: false
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 200
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with: { python-version: "3.12" }
       - name: Build
         run: python -u tools/build_courses.py
